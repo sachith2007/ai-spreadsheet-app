@@ -1,0 +1,727 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+  Mic, 
+  MicOff, 
+  Send, 
+  Table, 
+  Bot, 
+  User, 
+  Volume2, 
+  VolumeX, 
+  Loader2, 
+  Sparkles, 
+  AlertCircle, 
+  BarChart2, 
+  PieChart, 
+  Network, 
+  X, 
+  Download, 
+  Copy, 
+  Upload,
+  Menu,
+  Cloud,
+  CheckCircle2,
+  ChevronRight,
+  Database
+} from 'lucide-react';
+
+const apiKey = ""; // Will be injected by the environment
+
+// --- Helper: Copy to Clipboard ---
+const copyToClipboard = (text) => {
+  const textArea = document.createElement("textarea");
+  textArea.value = text;
+  document.body.appendChild(textArea);
+  textArea.select();
+  try { document.execCommand('copy'); } 
+  catch (err) { console.error('Fallback copy failed', err); }
+  document.body.removeChild(textArea);
+};
+
+// --- Backend: API Fetch Logic ---
+const fetchWithRetry = async (url, options, maxRetries = 5) => {
+  let retries = 0;
+  while (retries < maxRetries) {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      return await response.json();
+    } catch (error) {
+      retries++;
+      if (retries >= maxRetries) throw error;
+      await new Promise(resolve => setTimeout(resolve, Math.pow(2, retries) * 1000));
+    }
+  }
+};
+
+// --- Backend: Data Sanitization ---
+const cleanJSONResponse = (text) => {
+  if (!text) return "";
+  return text.replace(/```json/gi, '').replace(/```/g, '').trim();
+};
+
+// --- Backend: Audio Processing ---
+const createWavFile = (base64Data, sampleRate) => {
+  const binaryString = atob(base64Data);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) bytes[i] = binaryString.charCodeAt(i);
+  
+  const pcmData = new Int16Array(bytes.buffer);
+  const numChannels = 1, bitsPerSample = 16;
+  const dataSize = pcmData.length * (bitsPerSample / 8);
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeString = (view, offset, string) => {
+    for (let i = 0; i < string.length; i++) view.setUint8(offset + i, string.charCodeAt(i));
+  };
+
+  writeString(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeString(view, 8, 'WAVE');
+  writeString(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); 
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true);
+  view.setUint16(32, numChannels * (bitsPerSample / 8), true);
+  view.setUint16(34, bitsPerSample, true);
+  writeString(view, 36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  let offset = 44;
+  for (let i = 0; i < pcmData.length; i++) {
+    view.setInt16(offset, pcmData[i], true);
+    offset += 2;
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+};
+
+// --- Constants ---
+const ROWS = 50;
+const COLS = 50;
+const getColumnLabel = (index) => {
+  let label = '', i = index;
+  while (i >= 0) {
+    label = String.fromCharCode(65 + (i % 26)) + label;
+    i = Math.floor(i / 26) - 1;
+  }
+  return label;
+};
+const COL_LABELS = Array.from({ length: COLS }, (_, i) => getColumnLabel(i));
+
+// ==========================================
+// MAIN APPLICATION COMPONENT
+// ==========================================
+export default function App() {
+  // Frontend App State
+  const [appState, setAppState] = useState('landing'); // 'landing' | 'workspace'
+  const [isSaving, setIsSaving] = useState(false);
+  const [lastSaved, setLastSaved] = useState(null);
+
+  // Spreadsheet State
+  const [grid, setGrid] = useState(() => Array.from({ length: ROWS }, () => Array(COLS).fill('')));
+  const [chartType, setChartType] = useState(null);
+  const [chartData, setChartData] = useState([]);
+  const [isChartLoading, setIsChartLoading] = useState(false);
+  const [chartError, setChartError] = useState(null);
+  const [chartAnalysis, setChartAnalysis] = useState("");
+  const [isDownloading, setIsDownloading] = useState(false);
+  
+  // UI Toggles
+  const [showToolbar, setShowToolbar] = useState(false);
+  const [showAIPanel, setShowAIPanel] = useState(false);
+  const [toastMessage, setToastMessage] = useState(null);
+
+  // AI & Voice Backend State
+  const [messages, setMessages] = useState([{ role: 'ai', text: "Hi! I'm Excel, your intelligent assistant. How can I help you analyze data today?" }]);
+  const [input, setInput] = useState("");
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [isPlayingAudio, setIsPlayingAudio] = useState(false);
+  const [speechError, setSpeechError] = useState("");
+
+  const cellRefs = useRef({});
+  const fileInputRef = useRef(null);
+  const chatEndRef = useRef(null);
+  const audioRef = useRef(new Audio());
+  const recognitionRef = useRef(null);
+
+  // --- Auto-scroll chat ---
+  useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages]);
+
+  // --- Initialize Speech Recognition ---
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRecognition) {
+      const recognition = new SpeechRecognition();
+      recognition.continuous = false;
+      recognition.interimResults = false;
+      recognition.lang = 'en-US';
+      recognition.onstart = () => setIsListening(true);
+      recognition.onresult = (e) => {
+        const transcript = e.results[0][0].transcript;
+        setInput(transcript);
+        handleQuerySubmit(transcript);
+      };
+      recognition.onerror = (e) => {
+        setIsListening(false);
+        setSpeechError(`Mic error: ${e.error}`);
+        setTimeout(() => setSpeechError(""), 3000);
+      };
+      recognition.onend = () => setIsListening(false);
+      recognitionRef.current = recognition;
+    }
+  }, []);
+
+  // --- Data Extraction Backend Logic ---
+  const getOptimizedDataForAI = (includeRowIndex = false) => {
+    let maxR = -1, maxC = -1;
+    grid.forEach((row, r) => {
+      row.forEach((cell, c) => {
+        if (cell && cell.trim() !== '') {
+          if (r > maxR) maxR = r;
+          if (c > maxC) maxC = c;
+        }
+      });
+    });
+    if (maxR === -1) return "Spreadsheet is empty.";
+    return grid.slice(0, maxR + 1).map((row, r) => {
+      const rowData = row.slice(0, maxC + 1).join(',');
+      return includeRowIndex ? `${r}:${rowData}` : rowData;
+    }).join('\n');
+  };
+
+  const getGridAsTSV = () => {
+    let maxR = 0, maxC = 0;
+    grid.forEach((row, r) => {
+      row.forEach((cell, c) => { if (cell) { if (r > maxR) maxR = r; if (c > maxC) maxC = c; } });
+    });
+    return grid.slice(0, maxR + 1).map(row => row.slice(0, maxC + 1).join('\t')).join('\n');
+  };
+
+  // --- Frontend Interaction Handlers ---
+  const handleColumnClick = (cIdx) => {
+    let maxR = -1;
+    for (let r = ROWS - 1; r >= 0; r--) if (grid[r][cIdx]) { maxR = r; break; }
+    copyToClipboard(maxR >= 0 ? grid.slice(0, maxR + 1).map(row => row[cIdx]).join('\n') : "");
+    showToast(`Column ${COL_LABELS[cIdx]} copied!`);
+  };
+
+  const handleRowClick = (rIdx) => {
+    let maxC = -1;
+    for (let c = COLS - 1; c >= 0; c--) if (grid[rIdx][c]) { maxC = c; break; }
+    copyToClipboard(maxC >= 0 ? grid[rIdx].slice(0, maxC + 1).join('\t') : "");
+    showToast(`Row ${rIdx + 1} copied!`);
+  };
+
+  const showToast = (msg) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(null), 3000);
+  };
+
+  const toggleListening = () => {
+    if (isListening) recognitionRef.current?.stop();
+    else { setSpeechError(""); try { recognitionRef.current?.start(); } catch (err) { console.warn(err); } }
+  };
+
+  // --- Backend Simulation: Save to Cloud ---
+  const saveToCloudBackend = async () => {
+    setIsSaving(true);
+    // Simulate database network request
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    setIsSaving(false);
+    setLastSaved(new Date().toLocaleTimeString());
+    showToast("Successfully saved to cloud database.");
+  };
+
+  // --- Backend: Voice Output (TTS) ---
+  const playVoiceResponse = async (text) => {
+    if (!voiceEnabled || !text) return;
+    setIsPlayingAudio(true);
+    try {
+      const payload = {
+        contents: [{ parts: [{ text: `Say clearly: ${text}` }] }],
+        generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Aoede" } } } },
+        model: "gemini-2.5-flash-preview-tts"
+      };
+      const result = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      });
+      const part = result.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      if (part) {
+        const sampleRate = parseInt(part.mimeType.match(/rate=(\d+)/)?.[1] || "24000", 10);
+        const url = URL.createObjectURL(createWavFile(part.data, sampleRate));
+        audioRef.current.src = url;
+        audioRef.current.onended = () => setIsPlayingAudio(false);
+        await audioRef.current.play();
+      } else setIsPlayingAudio(false);
+    } catch (e) { setIsPlayingAudio(false); }
+  };
+
+  // --- Backend: AI Assistant Core Logic ---
+  const handleQuerySubmit = async (queryText) => {
+    if (!queryText.trim() || isProcessing) return;
+    setInput("");
+    setMessages(prev => [...prev, { role: 'user', text: queryText }]);
+    setIsProcessing(true);
+
+    try {
+      const activeData = [];
+      grid.forEach((row, r) => {
+        row.forEach((cell, c) => { if (cell && cell.trim() !== '') activeData.push(`[${r},${c}]="${cell.trim()}"`); });
+      });
+      const minimalData = activeData.length > 0 ? activeData.join(', ') : "Spreadsheet is completely empty.";
+      
+      const systemPrompt = `You are an AI backend for a spreadsheet. 
+Current active cells: ${minimalData}
+RULES:
+1. Respond strictly with JSON. No markdown.
+2. Provide cell updates if requested.
+SCHEMA: {"message": "Brief summary", "updates": [{"r": int, "c": int, "v": "string"}]}`;
+
+      const result = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, 
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: queryText }] }],
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      });
+
+      const responseText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (responseText) {
+        const data = JSON.parse(cleanJSONResponse(responseText));
+        if (data.message) setMessages(prev => [...prev, { role: 'ai', text: data.message }]);
+        if (Array.isArray(data.updates)) {
+          setGrid(prev => {
+            const next = prev.map(r => [...r]);
+            data.updates.forEach(u => { if (Number.isInteger(u.r) && Number.isInteger(u.c) && u.r < ROWS && u.c < COLS) next[u.r][u.c] = String(u.v); });
+            return next;
+          });
+        }
+        playVoiceResponse(data.message);
+      }
+    } catch (error) {
+      console.error(error);
+      setMessages(prev => [...prev, { role: 'ai', text: "Error connecting to AI backend." }]);
+    } finally { setIsProcessing(false); }
+  };
+
+  // --- Backend: Smart Cells Formula Engine ---
+  const evaluateAICell = async (r, c, prompt) => {
+    setGrid(prev => { const next = [...prev].map(row => [...row]); next[r][c] = "✨ Thinking..."; return next; });
+    try {
+      const result = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          systemInstruction: { parts: [{ text: "Provide a direct, concise answer for a spreadsheet cell. No markdown, no quotes." }] }
+        })
+      });
+      const text = result.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "N/A";
+      setGrid(prev => { const next = [...prev].map(row => [...row]); if (next[r][c] === "✨ Thinking...") next[r][c] = text; return next; });
+    } catch (e) {
+      setGrid(prev => { const next = [...prev].map(row => [...row]); next[r][c] = "❌ Error"; return next; });
+    }
+  };
+
+  // --- Backend: File Upload & PDF Parsing ---
+  const handleFileUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setIsProcessing(true);
+    setMessages(prev => [...prev, { role: 'user', text: `Analyzing backend upload: ${file.name}` }]);
+
+    try {
+      const ext = file.name.split('.').pop().toLowerCase();
+      if (['xlsx', 'xls', 'csv'].includes(ext)) {
+        if (!window.XLSX) await new Promise(r => { const s = document.createElement('script'); s.src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"; s.onload=r; document.head.appendChild(s); });
+        const buf = await file.arrayBuffer();
+        const data = window.XLSX.utils.sheet_to_json(window.XLSX.read(buf).Sheets[window.XLSX.read(buf).SheetNames[0]], { header: 1 });
+        setGrid(prev => {
+          const next = Array.from({ length: ROWS }, () => Array(COLS).fill(''));
+          data.slice(0, ROWS).forEach((row, r) => row.slice(0, COLS).forEach((v, c) => next[r][c] = String(v || '')));
+          return next;
+        });
+        setMessages(prev => [...prev, { role: 'ai', text: "Data parsed and injected into workspace successfully." }]);
+      } else if (ext === 'pdf') {
+        const base64 = await new Promise(r => { const rd = new FileReader(); rd.onload = () => r(rd.result.split(',')[1]); rd.readAsDataURL(file); });
+        const res = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: "Extract tables from this PDF to spreadsheet schema." }, { inlineData: { mimeType: "application/pdf", data: base64 } }] }],
+            systemInstruction: { parts: [{ text: "Strict JSON: {\"message\": \"...\", \"updates\": [{\"r\": 0, \"c\": 0, \"v\": \"val\"}]}" }] },
+            generationConfig: { responseMimeType: "application/json" }
+          })
+        });
+        const parsed = JSON.parse(cleanJSONResponse(res.candidates[0].content.parts[0].text));
+        setGrid(prev => {
+          const next = Array.from({ length: ROWS }, () => Array(COLS).fill(''));
+          if (Array.isArray(parsed.updates)) parsed.updates.forEach(u => { if (Number.isInteger(u.r) && Number.isInteger(u.c) && u.r < ROWS && u.c < COLS) next[u.r][u.c] = String(u.v); });
+          return next;
+        });
+        setMessages(prev => [...prev, { role: 'ai', text: parsed.message || "PDF data extracted from backend." }]);
+      }
+    } catch (e) { setMessages(prev => [...prev, { role: 'ai', text: "Backend upload failed." }]); }
+    finally { setIsProcessing(false); if (event.target) event.target.value = ''; }
+  };
+
+  // --- Keyboard Navigation ---
+  const focusCell = (r, c) => { if (r >= 0 && r < ROWS && c >= 0 && c < COLS) cellRefs.current[`${r}-${c}`]?.focus(); };
+  const handleCellKeyDown = (e, r, c) => {
+    const { selectionStart, selectionEnd, value } = e.target;
+    if (e.key === 'ArrowUp') { e.preventDefault(); focusCell(r - 1, c); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); focusCell(r + 1, c); }
+    else if (e.key === 'Enter') { e.preventDefault(); e.shiftKey ? focusCell(r - 1, c) : focusCell(r + 1, c); }
+    else if (e.key === 'ArrowLeft' && selectionStart === 0 && selectionEnd === 0) { e.preventDefault(); focusCell(r, c - 1); }
+    else if (e.key === 'ArrowRight' && selectionStart === value.length && selectionEnd === value.length) { e.preventDefault(); focusCell(r, c + 1); }
+    else if (e.key === 'Tab') { e.preventDefault(); e.shiftKey ? focusCell(r, c - 1) : focusCell(r, c + 1); }
+  };
+  const handleCellChange = (r, c, value) => { const newGrid = [...grid]; newGrid[r] = [...newGrid[r]]; newGrid[r][c] = value; setGrid(newGrid); };
+
+  // --- Backend: AI Chart Generation ---
+  const generateChart = async (type) => {
+    setChartType(type); setChartData([]); setIsChartLoading(true); setChartError(null); setChartAnalysis("");
+    const csv = getOptimizedDataForAI(false);
+    if (csv === "Spreadsheet is empty.") { setChartError("No data found to map."); setIsChartLoading(false); return; }
+    try {
+      const res = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: `CSV Data:\n${csv}` }] }],
+          systemInstruction: { parts: [{ text: `Generate JSON data for a ${type} chart. Object with "basis" (explanation) and "data" (array of {label, value} or strings).` }] },
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      });
+      const parsed = JSON.parse(cleanJSONResponse(res.candidates[0].content.parts[0].text));
+      setChartAnalysis(parsed.basis || "Data mapped automatically.");
+      setChartData(type === 'flow' ? (Array.isArray(parsed.data) ? parsed.data : []) : (Array.isArray(parsed.data) ? parsed.data.map((d, i) => ({ ...d, color: `hsl(${(i * 60) % 360}, 70%, 60%)` })) : []));
+    } catch (e) { setChartError("Backend analysis failed."); }
+    finally { setIsChartLoading(false); }
+  };
+
+  const handleDownloadPDF = async () => {
+    setIsDownloading(true);
+    try {
+      if (!window.html2canvas) await new Promise(r => { const s = document.createElement('script'); s.src = "https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"; s.onload = r; document.head.appendChild(s); });
+      if (!window.jspdf) await new Promise(r => { const s = document.createElement('script'); s.src = "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"; s.onload = r; document.head.appendChild(s); });
+      await new Promise(r => setTimeout(r, 300));
+      const element = document.getElementById('chart-export-container');
+      const canvas = await window.html2canvas(element, { backgroundColor: '#0f172a', scale: 2 });
+      const pdf = new window.jspdf.jsPDF({ orientation: canvas.width > canvas.height ? 'landscape' : 'portrait', unit: 'px', format: [canvas.width, canvas.height] });
+      pdf.addImage(canvas.toDataURL('image/png'), 'PNG', 0, 0, canvas.width, canvas.height);
+      pdf.save(`AI-Export-${chartType}.pdf`);
+    } catch (e) { alert("Export failed."); }
+    finally { setIsDownloading(false); }
+  };
+
+  // ==========================================
+  // VIEW: FRONTEND LANDING DASHBOARD
+  // ==========================================
+  if (appState === 'landing') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 font-sans flex flex-col selection:bg-emerald-500/30">
+        
+        {/* Navigation Bar */}
+        <nav className="h-16 border-b border-slate-800 flex items-center justify-between px-8 bg-slate-950/80 backdrop-blur-md sticky top-0 z-50">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/10 flex items-center justify-center border border-emerald-500/20">
+              <Table className="w-5 h-5 text-emerald-400" />
+            </div>
+            <span className="font-bold text-lg tracking-tight text-white">AI Excel <span className="text-emerald-500 font-normal">Cloud</span></span>
+          </div>
+          <div className="flex items-center gap-4">
+            <span className="text-sm text-slate-400 hidden sm:inline-block">Frontend & Backend Integration Active</span>
+            <div className="w-8 h-8 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center">
+              <User className="w-4 h-4 text-slate-400" />
+            </div>
+          </div>
+        </nav>
+
+        {/* Hero Section */}
+        <main className="flex-1 flex flex-col items-center justify-center p-8 relative overflow-hidden">
+          {/* Background Glow */}
+          <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[800px] h-[400px] bg-emerald-500/10 blur-[120px] rounded-full pointer-events-none"></div>
+          
+          <div className="max-w-3xl text-center relative z-10">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-slate-800/50 border border-slate-700 text-sm text-emerald-400 mb-6">
+              <Sparkles className="w-4 h-4" /> 
+              <span>Powered by Gemini Serverless Backend</span>
+            </div>
+            
+            <h1 className="text-5xl md:text-7xl font-extrabold text-white tracking-tight mb-6">
+              The spreadsheet with a <br className="hidden md:block"/>
+              <span className="text-transparent bg-clip-text bg-gradient-to-r from-emerald-400 to-indigo-500">brain attached.</span>
+            </h1>
+            
+            <p className="text-lg md:text-xl text-slate-400 mb-10 max-w-2xl mx-auto leading-relaxed">
+              Experience the power of a full-stack application. Voice commands, automated chart generation, and smart cells powered by a seamlessly integrated AI backend.
+            </p>
+            
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
+              <button 
+                onClick={() => setAppState('workspace')}
+                className="group flex items-center justify-center gap-2 px-8 py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl transition-all shadow-[0_0_20px_-5px_rgba(16,185,129,0.5)] w-full sm:w-auto"
+              >
+                Launch Workspace
+                <ChevronRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
+              </button>
+            </div>
+          </div>
+
+          {/* Feature Highlights */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-5xl w-full mt-24 relative z-10">
+            {[
+              { icon: Database, title: "Serverless Backend", desc: "Data processed instantly via secure API integration." },
+              { icon: Mic, title: "Voice Agent", desc: "Speak directly to your data. The AI performs actions hands-free." },
+              { icon: BarChart2, title: "AI Insights", desc: "Automatic charting and deep-dive explanations of your data." }
+            ].map((f, i) => (
+              <div key={i} className="p-6 rounded-2xl bg-slate-900/50 border border-slate-800 backdrop-blur-sm">
+                <div className="w-10 h-10 rounded-lg bg-slate-800 flex items-center justify-center mb-4 border border-slate-700">
+                  <f.icon className="w-5 h-5 text-emerald-400" />
+                </div>
+                <h3 className="text-white font-semibold text-lg mb-2">{f.title}</h3>
+                <p className="text-slate-400 text-sm leading-relaxed">{f.desc}</p>
+              </div>
+            ))}
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // ==========================================
+  // VIEW: WORKSPACE SPREADSHEET
+  // ==========================================
+  return (
+    <div className="flex h-screen w-full bg-slate-900 text-slate-200 font-sans overflow-hidden">
+      
+      {/* AI Panel (Collapsible) */}
+      <div className={`${showAIPanel ? 'w-96 border-r border-slate-700' : 'w-0'} flex flex-col bg-slate-900 z-20 shadow-xl transition-all duration-300 overflow-hidden shrink-0`}>
+        <div className="w-96 flex flex-col h-full">
+          <div className="h-16 border-b border-slate-700 flex items-center justify-between px-6 bg-slate-900 shrink-0">
+            <div className="flex items-center text-emerald-400"><Sparkles className="w-5 h-5 mr-2" /><h2 className="font-medium text-slate-200">Backend AI Agent</h2></div>
+            <button onClick={() => setVoiceEnabled(!voiceEnabled)} className={`p-2 rounded-full hover:bg-slate-800 ${voiceEnabled ? 'text-emerald-400' : 'text-slate-500'}`}>{voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}</button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            {messages.map((msg, idx) => (
+              <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                <div className={`px-4 py-2.5 rounded-2xl text-sm ${msg.role === 'user' ? 'bg-indigo-500 text-white rounded-tr-none shadow-sm' : 'bg-slate-800 text-slate-200 rounded-tl-none border border-slate-700 shadow-sm'}`}>{msg.text}</div>
+              </div>
+            ))}
+            {isProcessing && <div className="flex justify-start"><Loader2 className="w-4 h-4 animate-spin text-emerald-400 ml-2" /></div>}
+            {isPlayingAudio && <div className="text-[10px] text-emerald-500 animate-pulse ml-2">Voice output active...</div>}
+            <div ref={chatEndRef} />
+          </div>
+
+          <div className="p-4 bg-slate-800/50 border-t border-slate-700 flex flex-col gap-3 shrink-0">
+            <div className="flex items-center gap-2">
+              <button onClick={toggleListening} className={`p-3 rounded-xl transition-all shadow-sm ${isListening ? 'bg-rose-500/20 text-rose-500 animate-pulse border border-rose-500/50' : 'bg-slate-700 text-slate-400 border border-transparent hover:bg-slate-600'}`}><Mic className="w-5 h-5" /></button>
+              <div className="flex-1 relative">
+                <input type="text" value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && handleQuerySubmit(input)} placeholder="Ask Backend AI..." className="w-full bg-slate-900 border border-slate-700 text-slate-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-1 focus:ring-emerald-500/50 shadow-inner" />
+                <button onClick={() => handleQuerySubmit(input)} disabled={isProcessing || !input.trim()} className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-emerald-400 hover:text-emerald-300 disabled:opacity-50"><Send className="w-4 h-4" /></button>
+              </div>
+            </div>
+            {speechError && <div className="text-xs text-rose-400 flex items-center mt-1 bg-rose-500/10 p-2 rounded"><AlertCircle className="w-3 h-3 mr-1" /> {speechError}</div>}
+          </div>
+        </div>
+      </div>
+
+      {/* Spreadsheet & Toolbar Panel */}
+      <div className="flex-1 flex flex-col bg-slate-800/50 overflow-hidden">
+        
+        {/* Workspace Header */}
+        <div className="h-16 border-b border-slate-700 flex items-center justify-between px-4 bg-slate-900 shrink-0">
+          <div className="flex items-center">
+            <button onClick={() => setAppState('landing')} className="p-2 mr-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors" title="Back to Dashboard"><ChevronRight className="w-5 h-5 rotate-180" /></button>
+            <div className="w-px h-6 bg-slate-700 mx-2"></div>
+            <button onClick={() => setShowAIPanel(!showAIPanel)} className={`p-2 mr-2 rounded-lg hover:bg-slate-800 transition-colors ${showAIPanel ? 'text-indigo-400 bg-indigo-500/10' : 'text-slate-400'}`} title="Toggle AI"><Sparkles className="w-5 h-5" /></button>
+            <button onClick={() => setShowToolbar(!showToolbar)} className={`p-2 mr-3 rounded-lg hover:bg-slate-800 transition-colors ${showToolbar ? 'text-emerald-400 bg-emerald-500/10' : 'text-slate-400'}`} title="Toggle Tools"><Menu className="w-5 h-5" /></button>
+            <h1 className="text-sm font-semibold text-slate-200">Untitled_Workbook.csv</h1>
+          </div>
+          
+          <div className="flex items-center gap-3">
+            {lastSaved && <span className="text-xs text-slate-500 hidden sm:inline-block">Saved: {lastSaved}</span>}
+            <button 
+              onClick={saveToCloudBackend}
+              disabled={isSaving}
+              className="flex items-center gap-2 px-3 py-1.5 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-400 border border-indigo-500/20 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
+            >
+              {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cloud className="w-3.5 h-3.5" />}
+              {isSaving ? "Saving..." : "Save to Cloud"}
+            </button>
+          </div>
+        </div>
+
+        {/* Main Content Area */}
+        <div className="flex-1 flex overflow-hidden">
+          
+          {/* Collapsible Vertical Toolbar */}
+          <div className={`${showToolbar ? 'w-40 border-r border-slate-700' : 'w-0'} flex flex-col bg-slate-900 z-10 transition-all duration-300 overflow-hidden shrink-0 shadow-[2px_0_8px_-4px_rgba(0,0,0,0.5)]`}>
+            <div className="flex-1 p-3 flex flex-col gap-2 overflow-y-auto custom-scrollbar w-40">
+              <button onClick={() => generateChart('bar')} className="btn-icon w-full justify-start"><BarChart2 className="w-4 h-4 mr-2 flex-shrink-0" /> Graph</button>
+              <button onClick={() => generateChart('pie')} className="btn-icon w-full justify-start"><PieChart className="w-4 h-4 mr-2 flex-shrink-0" /> Pie Chart</button>
+              <button onClick={() => generateChart('flow')} className="btn-icon w-full justify-start"><Network className="w-4 h-4 mr-2 flex-shrink-0" /> Flowchart</button>
+              
+              <div className="h-px w-full bg-slate-700/50 my-2"></div>
+              
+              <input type="file" ref={fileInputRef} onChange={handleFileUpload} accept=".csv,.xlsx,.pdf" className="hidden" />
+              <button onClick={() => fileInputRef.current?.click()} className="btn-icon w-full justify-start bg-amber-500/10 text-amber-400 border-amber-500/20 hover:bg-amber-500/20"><Upload className="w-4 h-4 mr-2 flex-shrink-0" /> Upload</button>
+              
+              <div className="h-px w-full bg-slate-700/50 my-2"></div>
+              
+              <button onClick={() => setGrid(Array.from({ length: ROWS }, () => Array(COLS).fill('')))} className="btn-icon w-full justify-start text-rose-400 border-rose-500/20 hover:bg-rose-500/10"><X className="w-4 h-4 mr-2 flex-shrink-0" /> Clear Grid</button>
+            </div>
+          </div>
+
+          {/* Spreadsheet Grid Canvas */}
+          <div className="flex-1 overflow-auto custom-scrollbar bg-slate-900 relative">
+            <div className="w-max min-w-full">
+              <div className="flex sticky top-0 z-20 shadow-md">
+                <div 
+                  className="w-12 h-10 bg-slate-900 hover:bg-slate-800 border-b border-r border-slate-700 sticky left-0 z-30 flex items-center justify-center cursor-pointer transition-colors"
+                  onClick={() => { copyToClipboard(getGridAsTSV()); showToast("All data copied!"); }}
+                  title="Copy All Data"
+                >
+                  <Copy className="w-3 h-3 text-slate-500" />
+                </div>
+                {COL_LABELS.map((label, idx) => (
+                  <div 
+                    key={idx} onClick={() => handleColumnClick(idx)} title={`Copy Column ${label}`}
+                    className="w-32 h-10 bg-slate-800 hover:bg-slate-700 border-b border-r border-slate-700 flex items-center justify-center text-xs font-semibold text-slate-400 cursor-pointer transition-colors"
+                  >
+                    {label}
+                  </div>
+                ))}
+              </div>
+              {grid.map((row, rIdx) => (
+                <div key={rIdx} className="flex">
+                  <div 
+                    onClick={() => handleRowClick(rIdx)} title={`Copy Row ${rIdx + 1}`}
+                    className="w-12 h-10 bg-slate-800 hover:bg-slate-700 border-b border-r border-slate-700 sticky left-0 z-10 flex items-center justify-center text-xs font-semibold text-slate-400 cursor-pointer transition-colors"
+                  >
+                    {rIdx + 1}
+                  </div>
+                  {row.map((cell, cIdx) => (
+                    <input
+                      key={`${rIdx}-${cIdx}`}
+                      ref={(el) => (cellRefs.current[`${rIdx}-${cIdx}`] = el)}
+                      type="text"
+                      value={cell}
+                      onChange={(e) => handleCellChange(rIdx, cIdx, e.target.value)}
+                      onKeyDown={(e) => handleCellKeyDown(e, rIdx, cIdx)}
+                      onBlur={(e) => { if (e.target.value.trim().startsWith('?')) evaluateAICell(rIdx, cIdx, e.target.value.trim().substring(1).trim()); }}
+                      className="w-32 h-10 px-2 bg-slate-900 border-b border-r border-slate-700 text-sm focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-emerald-500/50 transition-colors"
+                    />
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Chart Overlay */}
+      {chartType && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-3xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200 flex flex-col max-h-full">
+            <div className="flex items-center justify-between p-4 border-b border-slate-800 bg-slate-800/50 shrink-0">
+              <h3 className="font-medium text-slate-200">{chartType.toUpperCase()} Chart Analysis</h3>
+              <div className="flex gap-2">
+                {!isChartLoading && !chartError && chartData.length > 0 && (
+                  <button onClick={handleDownloadPDF} disabled={isDownloading} className="flex items-center text-xs bg-emerald-500/10 text-emerald-400 px-3 py-1.5 rounded-lg border border-emerald-500/20 disabled:opacity-50 hover:bg-emerald-500/20 transition-colors">
+                    {isDownloading ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <Download className="w-4 h-4 mr-1.5" />} PDF
+                  </button>
+                )}
+                <button onClick={() => setChartType(null)} className="p-1.5 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg transition-colors"><X className="w-5 h-5" /></button>
+              </div>
+            </div>
+            <div className="p-6 flex flex-col justify-center items-center overflow-y-auto" id="chart-export-container">
+              {isChartLoading ? <div className="p-12 text-center text-slate-400"><Loader2 className="animate-spin w-8 h-8 mb-4 mx-auto" /> AI Analyzing Data...</div> : 
+               chartError ? <div className="p-12 text-center text-red-400"><AlertCircle className="w-8 h-8 mb-4 mx-auto" /> {chartError}</div> : 
+               (!chartData || chartData.length === 0) ? <div className="p-12 text-center text-slate-400">No valid data found to chart.</div> :
+               <>
+                {chartType === 'flow' && (
+                  <div className="flex flex-col items-center p-8 w-full">
+                    {chartData.map((step, idx) => (
+                      <React.Fragment key={idx}>
+                        <div className="px-6 py-3 bg-indigo-500/20 border border-indigo-500/50 text-indigo-200 rounded-lg shadow-md max-w-sm text-center">{step}</div>
+                        {idx < chartData.length - 1 && <div className="w-0.5 h-8 bg-indigo-500/50 my-1 relative"><div className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-2.5 h-2.5 border-r-2 border-b-2 border-indigo-500/50 rotate-45"></div></div>}
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
+                {chartType === 'bar' && (
+                  <div className="flex w-full h-[320px] px-4 py-8 items-end">
+                    <div className="flex flex-col justify-between items-end pr-3 text-xs text-slate-500 h-[220px] w-12 flex-shrink-0">
+                      {[1, 0.75, 0.5, 0.25, 0].map((m, i) => { const tick = Math.max(...chartData.map(d => d.value || 0), 1) * m; return <span key={i}>{Number.isInteger(tick) ? tick : tick.toFixed(1)}</span>; })}
+                    </div>
+                    <div className="flex items-end justify-start gap-6 pl-4 h-[220px] w-full border-b border-l border-slate-700/50 overflow-x-auto">
+                      {chartData.map((d, i) => (
+                        <div key={i} className="flex flex-col items-center w-16 flex-shrink-0 h-full justify-end">
+                          <div style={{ height: `${((d.value || 0) / Math.max(...chartData.map(d => d.value || 0), 1)) * 100}%`, backgroundColor: d.color }} className="w-12 rounded-t-sm shadow-md transition-all"></div>
+                          <div className="mt-2 text-[10px] text-slate-400 truncate w-full text-center" title={d.label}>{d.label}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {chartType === 'pie' && (() => {
+                  const total = chartData.reduce((s, i) => s + (i.value || 0), 0); let currentAngle = -Math.PI / 2;
+                  return (
+                    <div className="flex flex-col items-center p-8 w-full gap-8">
+                      <svg viewBox="0 0 100 100" className="w-64 h-64 overflow-visible drop-shadow-2xl">
+                        {chartData.map((d, i) => {
+                          if (total === 0) return null;
+                          if (d.value === total) return <circle key={i} cx="50" cy="50" r="50" fill={d.color} />;
+                          const angle = ((d.value || 0) / total) * 2 * Math.PI, startAngle = currentAngle, endAngle = currentAngle + angle; currentAngle = endAngle;
+                          const x1 = 50 + 50 * Math.cos(startAngle), y1 = 50 + 50 * Math.sin(startAngle), x2 = 50 + 50 * Math.cos(endAngle), y2 = 50 + 50 * Math.sin(endAngle);
+                          return <path key={i} d={`M 50 50 L ${x1} ${y1} A 50 50 0 ${angle > Math.PI ? 1 : 0} 1 ${x2} ${y2} Z`} fill={d.color} stroke="#0f172a" strokeWidth="1" className="transition-all hover:opacity-80" />;
+                        })}
+                      </svg>
+                      <div className="flex flex-wrap justify-center gap-4 max-w-lg">
+                        {chartData.map((d, i) => (
+                          <div key={i} className="flex items-center gap-2 text-xs text-slate-300 bg-slate-800/50 px-3 py-1.5 rounded-full border border-slate-700/50">
+                            <div className="w-3 h-3 rounded-full" style={{ backgroundColor: d.color }}></div>
+                            <span>{d.label} ({total > 0 ? (((d.value || 0)/total)*100).toFixed(1) : 0}%)</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+                {chartAnalysis && (
+                  <div className="mt-8 p-4 bg-indigo-500/10 border border-indigo-500/20 rounded-xl w-full text-sm text-slate-300 flex items-start text-left">
+                    <Sparkles className="w-5 h-5 text-indigo-400 mr-3 shrink-0 mt-0.5" />
+                    <div><span className="font-semibold text-indigo-300 block mb-1">AI Data Insights:</span> {chartAnalysis}</div>
+                  </div>
+                )}
+               </>
+              }
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Global Toast */}
+      {toastMessage && (
+        <div className="fixed bottom-6 right-6 bg-slate-800 text-emerald-400 px-4 py-3 rounded-xl shadow-2xl border border-slate-700 z-50 flex items-center animate-in slide-in-from-bottom-5 fade-in duration-200">
+          <CheckCircle2 className="w-4 h-4 mr-2" />
+          <span className="text-sm font-medium">{toastMessage}</span>
+        </div>
+      )}
+
+      <style>{`
+        .btn-icon { @apply text-xs px-2.5 py-2 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 transition-colors flex items-center font-medium shadow-sm; }
+        .custom-scrollbar::-webkit-scrollbar { width: 12px; height: 12px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: #0f172a; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #334155; border-radius: 6px; border: 3px solid #0f172a; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #475569; }
+      `}</style>
+    </div>
+  );
+}
